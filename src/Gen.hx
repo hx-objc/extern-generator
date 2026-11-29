@@ -267,11 +267,24 @@ class Gen {
 	function informal(cat:Container):Null<String> {
 		if (cat.origin.header == "NSObject") return null;
 		if (r.protocols.exists(cat.name) || r.protocols.exists(cat.name.replace("Deprecated", ""))) return "a formal protocol of its name";
+		if (INFORMAL_NAME.match(cat.name)) return "named as one";
+		if (INFORMAL_DOC.match(DOC_MARKS.replace(cat.doc, " "))) return "its documentation says so (\"" + INFORMAL_DOC.matched(0) + "\")";
 		if (cat.members.length == 0) return null;
 		for (m in cat.members)
 			if (!callback(m)) return null;
 		return "callbacks";
 	}
+
+	// a category's name saying it is for other objects (ABActionDelegate,
+	// IMVideoDataSource, SyncUIHelperInformalProtocol)
+	static final INFORMAL_NAME = ~/(Delegate|DataSource|DelegateMethods|InformalProtocol)$/;
+	// its documentation saying so: "The IKImageBrowserItem informal protocol
+	// declares...", "Protocol used to lazily supply image data"
+	// (CIImageProvider), "Methods to implement by any object in the responder
+	// chain" (QLPreviewPanelController)
+	static final INFORMAL_DOC = ~/informal protocol|^\s*protocol\b|methods to implement|must implement|implemented by/i;
+	// a comment's markers (`/**`, `/*!`, `*/`, a line's `*`, `///`, `@abstract`)
+	static final DOC_MARKS = ~/\/\*[*!]?|\*\/|^\s*\*+|\/\/\/?|@[a-z]+/gm;
 
 	// an instance method whose first parameter is its sender: named `sender`,
 	// a notification (`controlTextDidChange:`), or an object of a class the
@@ -996,6 +1009,28 @@ class Gen {
 		return v.length > 0 ? [availableMeta(v)] : [];
 	}
 
+	static function sameType(a:HType, b:HType):Bool
+		return switch [a, b] {
+			case [HPrim(p1, n1), HPrim(p2, n2)]: n1 == n2 && p1.join(".") == p2.join(".");
+			case [HVoid, HVoid]: true;
+			case [HClass(n1, o1, a1), HClass(n2, o2, a2)]: n1 == n2 && o1 == o2 && sameTypes(a1, a2);
+			case [HParam(n1, o1), HParam(n2, o2)]: n1 == n2 && o1 == o2;
+			case [HId(o1), HId(o2)]: o1 == o2;
+			case [HProto(n1, o1), HProto(n2, o2)]: n1 == n2 && o1 == o2;
+			case [HCF(n1, o1), HCF(n2, o2)]: n1 == n2 && o1 == o2;
+			case [HFun(a1, r1, o1), HFun(a2, r2, o2)]: o1 == o2 && sameType(r1, r2) && sameTypes(a1, a2);
+			case [HStruct(r1), HStruct(r2)]: r1 == r2 || r1.id == r2.id;
+			case [HEnum(e1), HEnum(e2)]: e1 == e2 || e1.id == e2.id;
+			case _: false;
+		}
+
+	static function sameTypes(a:Array<HType>, b:Array<HType>):Bool {
+		if (a.length != b.length) return false;
+		for (i in 0...a.length)
+			if (!sameType(a[i], b[i])) return false;
+		return true;
+	}
+
 	function methodField(f:FieldRec, ret:HType, isOverride:Bool, mod:Module):Field {
 		var m = [];
 		if (f.selMeta) m.push(meta(":selector", [str(f.sel)]));
@@ -1509,9 +1544,33 @@ class Gen {
 					} else {
 						var inherited = st.props.get(m.name);
 						if (inherited != null) {
-							if (!readonly && inherited.readonly) {
-								// readonly in a superclass, readwrite here: the setter alone
-								// (Haxe allows no redefinition of the variable)
+							var g = st.sels.get(getSel);
+							// (a type parameter's name is no type: the superclass's is its own, bound to
+							// what its subclass passes or to its default, HMMutableCharacteristicEvent's)
+							var tps = [];
+							paramsIn(h, tps);
+							if (!readonly && inherited.readonly && g != null && g.accessor && StringTools.startsWith(g.name, "get_")
+								&& tps.length == 0 && sameType(g.ret, h)) {
+								// readonly in a superclass, readwrite here: the variable again, (get, set),
+								// over the inherited getter (Haxe 5 lets a subclass redefine a variable
+								// that is no storage, keeping its accessors: HaxeFoundation/haxe#12822)
+								var pname = g.name.substr(4);
+								var f:FieldRec = {
+									name: "set_" + pname, sel: setSel, isStatic: false, params: [{name: "v", t: h}], ret: h, selMeta: pname != m.name || setter != null,
+									lib: lib, deprecated: depr, available: avl, instancetype: false, accessor: true, isOverload: false
+								};
+								var vm = [];
+								if (depr != null) vm.push(deprecatedMeta(depr));
+								if (avl.length > 0) vm.push(availableMeta(avl));
+								fields.push({name: pname, access: [], meta: vm, pos: POS, kind: FProp("get", "set", argType(h, mod))});
+								fields.push(methodField(f, h, false, mod));
+								st.names.set(f.name, f);
+								st.sels.set(setSel, f);
+								st.props.set(m.name, {readonly: false, setter: setSel});
+								tally(count, "readwrite redeclarations");
+							} else if (!readonly && inherited.readonly) {
+								// readonly in a superclass, readwrite here, but the inherited getter is
+								// no accessor of the same type: the setter alone
 								var f:FieldRec = {
 									name: "set_" + m.name, sel: setSel, isStatic: false, params: [{name: "v", t: h}], ret: HVoid, selMeta: true,
 									lib: lib, deprecated: depr, available: avl, instancetype: false, accessor: true, isOverload: false

@@ -292,8 +292,50 @@ class Reader {
 		c.protocols = protocolList(n);
 		var key = "C:" + cls + "(" + name + ")";
 		c.avail = avail.get(key);
+		if (cls == "NSObject") {
+			var begin = n.range != null ? location(n.range.begin) : -1, f = file;
+			if (begin >= 0) c.doc = commentBefore(f, begin);
+		}
 		members(n, c, o, key);
 		categories.push({cls: cls, cat: c});
+	}
+
+	var headerBytes = new Map<String, haxe.io.Bytes>();
+
+	// the comment ending right before byte offset `at` of header `path` (a
+	// category's documentation: `/*! ... */`, `/** ... */` or `///` lines), or
+	// "": clang's dump has no comments of system headers (unless
+	// -fretain-comments-from-system-headers, for every declaration of the SDK).
+	// Bytes, as clang's offsets are (a header's UTF-8 shifts a string's)
+	function commentBefore(path:String, at:Int):String {
+		var t = headerBytes.get(path);
+		if (t == null) headerBytes.set(path, t = try sys.io.File.getBytes(path) catch (_:Dynamic) haxe.io.Bytes.alloc(0));
+		if (at > t.length) return "";
+		inline function space(c:Int)
+			return c == " ".code || c == "\t".code || c == "\n".code || c == "\r".code;
+		var i = at;
+		function skipSpace()
+			while (i > 0 && space(t.get(i - 1)))
+				i--;
+		skipSpace();
+		if (i >= 2 && t.get(i - 2) == "*".code && t.get(i - 1) == "/".code) {
+			var open = i - 2;
+			while (open > 0 && !(t.get(open - 1) == "/".code && t.get(open) == "*".code))
+				open--;
+			return open == 0 ? "" : t.getString(open - 1, i - open + 1);
+		}
+		var lines = [];
+		while (i > 0) {
+			var lineStart = i;
+			while (lineStart > 0 && t.get(lineStart - 1) != "\n".code)
+				lineStart--;
+			var line = StringTools.trim(t.getString(lineStart, i - lineStart));
+			if (!StringTools.startsWith(line, "//")) break;
+			lines.unshift(line);
+			i = lineStart;
+			skipSpace();
+		}
+		return lines.join("\n");
 	}
 
 	function protocolDecl(n:Dynamic, o:Origin, span:Int) {

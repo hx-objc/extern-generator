@@ -102,6 +102,7 @@ class Container {
 	public var avail:Null<Availability>;
 	public var typeParams:Array<TypeParamInfo> = []; // a class's
 	public var superArgs:Null<Array<String>>; // the superclass's type arguments, as spelled
+	public var doc:String = ""; // a category of NSObject: its documentation comment, from its header (Gen.informal reads it)
 
 	public function new(name)
 		this.name = name;
