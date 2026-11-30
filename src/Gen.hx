@@ -1835,6 +1835,14 @@ class Gen {
 			});
 			tally(count, "covariant classes (upcast)");
 		}
+		// (Haxe strings, typed: NSStrings, beside NSStringArg)
+		if (name == "NSString" && packOf(c.origin) == "foundation") {
+			fields.push(stringsField("toHaxe", false, [], TPath({pack: [], name: "String"}), {expr: EConst(CIdent("this")), pos: POS},
+				"the Haxe string of this (a copy, unit for unit)"));
+			fields.push(stringsField("ofHaxe", true, [{name: "s", type: TPath({pack: [], name: "String"})}],
+				TPath({pack: [], name: "NSString"}), {expr: EConst(CIdent("s")), pos: POS}, "an NSString of s (an autoreleased copy, unit for unit)"));
+			tally(count, "NSString's conversions (toHaxe, ofHaxe)");
+		}
 		var impl = adoptions(name, st, mod, tail);
 		// (a root class: any object, hxmc.objc.Id)
 		if (c.superName == null) impl.push({pack: ["hxmc", "objc"], name: "Id"});
@@ -1855,6 +1863,18 @@ class Gen {
 			isExtern: true,
 			kind: TDClass(sup, impl, false, false, false),
 			fields: head.concat(fields).concat(tail)
+		};
+	}
+
+	// an inline field of NSString calling NSStrings' function of its name with arg
+	static function stringsField(name:String, isStatic:Bool, args:Array<FunctionArg>, ret:ComplexType, arg:Expr, doc:String):Field {
+		var fn = {expr: EField({expr: EConst(CIdent("NSStrings")), pos: POS}, name), pos: POS};
+		return {
+			name: name,
+			doc: doc,
+			access: isStatic ? [APublic, AStatic, AInline] : [APublic, AInline],
+			pos: POS,
+			kind: FFun({args: args, ret: ret, expr: {expr: EReturn({expr: ECall(fn, [arg]), pos: POS}), pos: POS}})
 		};
 	}
 
@@ -2150,14 +2170,9 @@ class Gen {
 					skip("macro: an NSString without Foundation", name);
 					null;
 				} else {
-					var fn = {expr: EConst(CIdent("hxmc")), pos: POS};
-					for (n in ["objc", "Strings", "toNSString"])
-						fn = {expr: EField(fn, n), pos: POS};
-					var call = {expr: ECall(fn, [str(s)]), pos: POS};
-					// (Strings.toNSString's id is a Ptr: the conversion is trusted)
-					var f = field([AFinal], ctype(HClass("NSString", false, []), mod), {expr: ECast(call, null), pos: POS});
-					f.meta = [meta(":hxmc.unsafe", [{expr: EConst(CIdent("gc")), pos: POS}])];
-					f;
+					var t = ctype(HClass("NSString", false, []), mod);
+					var fn = {expr: EField({expr: EConst(CIdent("foundation")), pos: POS}, "NSStrings"), pos: POS};
+					field([AFinal], t, {expr: ECall({expr: EField(fn, "ofHaxe"), pos: POS}, [str(s)]), pos: POS});
 				}
 		}
 	}
@@ -2203,13 +2218,80 @@ class Gen {
 
 	// --- output ---
 
+	// Haxe strings and NSStrings, unit for unit over hxmc.unsafe.Utf16, and
+	// CoreFoundation's functions (CFString is NSString, toll-free bridged):
+	// the one trusted place, so NSString's toHaxe and ofHaxe, NSStringArg and
+	// the CFSTR constants are typed. Its own declarations of CoreFoundation's
+	// functions: each platform's library has CoreFoundation, this one is shared.
+	static final NS_STRINGS = "import hxmc.I64;\nimport hxmc.unsafe.*;\n\n"
+		+ "// Haxe strings and NSStrings, unit for unit: both are UTF-16, either may keep a\n"
+		+ "// byte per unit (Latin-1), never through UTF-8, so a lone surrogate survives.\n"
+		+ "// Copies both ways (hxmc.unsafe.Utf16): an NSString made is autoreleased, as\n"
+		+ "// every id a value is; NSString's toHaxe and ofHaxe are these.\n"
+		+ "class NSStrings {\n"
+		+ "\tstatic inline var LATIN1 = 0x0201; // kCFStringEncodingISOLatin1\n\n"
+		+ "\t// the Haxe string of ns (nil: null)\n"
+		+ "\t@:hxmc.unsafe(gc) public static function toHaxe(ns:Null<NSString>):Null<String> {\n"
+		+ "\t\tif (ns == null) return null;\n"
+		+ "\t\tvar p:Ptr = cast ns;\n"
+		+ "\t\tvar n = CF.CFStringGetLength(p).toInt();\n"
+		+ "\t\tvar latin1 = CF.CFStringGetCStringPtr(p, LATIN1);\n"
+		+ "\t\tif (!latin1.isNull()) return Utf16.ofLatin1(latin1, n);\n"
+		+ "\t\tvar units = CF.CFStringGetCharactersPtr(p);\n"
+		+ "\t\tif (!units.isNull()) return Utf16.ofUnits(units, n);\n"
+		+ "\t\tvar buf = LibC.malloc((2 * n + 2 : I64));\n"
+		+ "\t\tCF.CFStringGetCharacters(p, new CFRange(0, n), buf);\n"
+		+ "\t\tvar s = Utf16.ofUnits(buf, n);\n"
+		+ "\t\tLibC.free(buf);\n"
+		+ "\t\treturn s;\n"
+		+ "\t}\n\n"
+		+ "\t// an NSString of s (null: nil): its units in malloc'd memory the NSString\n"
+		+ "\t// takes (freed with it, by kCFAllocatorMalloc)\n"
+		+ "\t@:hxmc.unsafe(gc) public static function ofHaxe(s:Null<String>):Null<NSString> {\n"
+		+ "\t\tif (s == null) return null;\n"
+		+ "\t\tvar n = s.length;\n"
+		+ "\t\tvar r:Ptr;\n"
+		+ "\t\tif (Utf16.isLatin1(s)) {\n"
+		+ "\t\t\tvar buf = LibC.malloc((n + 1 : I64));\n"
+		+ "\t\t\tUtf16.copyLatin1(s, buf);\n"
+		+ "\t\t\tr = CF.CFStringCreateWithBytesNoCopy(Ptr.nil(), buf, n, LATIN1, false, CF.kCFAllocatorMalloc);\n"
+		+ "\t\t} else {\n"
+		+ "\t\t\tvar buf = LibC.malloc((2 * n : I64));\n"
+		+ "\t\t\tUtf16.copyUnits(s, buf);\n"
+		+ "\t\t\tr = CF.CFStringCreateWithCharactersNoCopy(Ptr.nil(), buf, n, CF.kCFAllocatorMalloc);\n"
+		+ "\t\t}\n"
+		+ "\t\treturn cast Rt.objc_autorelease(r);\n"
+		+ "\t}\n"
+		+ "}\n\n"
+		+ "@:hxmc.struct private class CFRange {\n"
+		+ "\tpublic var location:I64;\n"
+		+ "\tpublic var length:I64;\n\n"
+		+ "\tpublic inline function new(location:I64, length:I64) {\n"
+		+ "\t\tthis.location = location;\n"
+		+ "\t\tthis.length = length;\n"
+		+ "\t}\n"
+		+ "}\n\n"
+		+ "@:hxmc.c @:hxmc.framework(\"CoreFoundation\") private extern class CF {\n"
+		+ "\tstatic final kCFAllocatorMalloc:Ptr;\n"
+		+ "\tstatic function CFStringGetLength(s:Ptr):I64;\n"
+		+ "\tstatic function CFStringGetCStringPtr(s:Ptr, encoding:Int):Ptr;\n"
+		+ "\tstatic function CFStringGetCharactersPtr(s:Ptr):Ptr;\n"
+		+ "\tstatic function CFStringGetCharacters(s:Ptr, range:CFRange, buffer:Ptr):Void;\n"
+		+ "\tstatic function CFStringCreateWithBytesNoCopy(alloc:Ptr, bytes:Ptr, numBytes:I64, encoding:Int, isExternal:Bool, deallocator:Ptr):Ptr;\n"
+		+ "\tstatic function CFStringCreateWithCharactersNoCopy(alloc:Ptr, chars:Ptr, numChars:I64, deallocator:Ptr):Ptr;\n"
+		+ "}\n\n"
+		+ "@:hxmc.c @:hxmc.lib(\"/usr/lib/libobjc.A.dylib\") private extern class Rt {\n"
+		+ "\tstatic function objc_autorelease(o:Ptr):Ptr;\n"
+		+ "}\n";
+
 	static final ARG_ABSTRACTS = [
 		"NSStringArg" => "// where an NSString is passed: one, or a Haxe String (an autoreleased copy:\n"
 			+ "// Cocoa copies the strings it keeps)\n"
 			+ "@:forward abstract NSStringArg(NSString) from NSString to NSString {\n"
-			+ "\t@:from @:hxmc.unsafe(gc) static inline function ofString(s:String):NSStringArg\n"
-			+ "\t\treturn cast hxmc.objc.Strings.toNSString(s);\n"
+			+ "\t@:from static inline function ofString(s:String):NSStringArg\n"
+			+ "\t\treturn NSStrings.ofHaxe(s);\n"
 			+ "}\n",
+		"NSStrings" => NS_STRINGS,
 		"NSNumberArg" => "// where an NSNumber is passed: one, or a Haxe Int, Float or Bool\n"
 			+ "@:forward abstract NSNumberArg(NSNumber) from NSNumber to NSNumber {\n"
 			+ "\t@:from static inline function ofInt(v:Int):NSNumberArg\n"
